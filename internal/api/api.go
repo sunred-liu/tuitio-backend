@@ -11,6 +11,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/tetedu/tuitio-backend/internal/activity"
+	"github.com/tetedu/tuitio-backend/internal/metrics"
 	"github.com/tetedu/tuitio-backend/internal/store"
 )
 
@@ -30,22 +31,51 @@ func (s *Server) SetActivityBroker(b *activity.Broker) *Server {
 	return s
 }
 
-func (s *Server) Routes() *http.ServeMux {
+// route is one method+pattern+handler binding. Keeping the full list in one
+// place lets routesMux register them and the OpenAPI drift test enumerate the
+// exact set that must appear in the spec.
+type route struct {
+	method  string
+	pattern string
+	handler http.HandlerFunc
+}
+
+func (s *Server) routes() []route {
+	return []route{
+		{"GET", "/{$}", s.index},
+		{"GET", "/healthz", s.health},
+		{"GET", "/api/institutions", s.institutions},
+		{"GET", "/api/institutions/{address}", s.institution},
+		{"GET", "/api/institutions/{address}/stats", s.institutionStats},
+		{"GET", "/api/grants", s.grants},
+		{"GET", "/api/grants/{id}", s.grant},
+		{"GET", "/api/grants/{id}/terms", s.terms},
+		{"GET", "/api/activity", s.activity},
+		{"GET", "/api/activity/stream", s.activityStream},
+		{"GET", "/api/stats", s.stats},
+		{"GET", "/api/indexer", s.indexer},
+		{"GET", "/openapi.json", s.openapi},
+	}
+}
+
+// routesMux builds the route table without the metrics wrapper, so tests can
+// assert wiring without executing handlers against a nil store. The Prometheus
+// scrape endpoint at /metrics is served alongside the API routes.
+func (s *Server) routesMux() *http.ServeMux {
 	mux := http.NewServeMux()
 	// "/{$}" matches the root path exactly, so unknown paths still 404
 	// rather than falling through to this handler.
-	mux.HandleFunc("GET /{$}", s.index)
-	mux.HandleFunc("GET /healthz", s.health)
-	mux.HandleFunc("GET /api/institutions", s.institutions)
-	mux.HandleFunc("GET /api/institutions/{address}", s.institution)
-	mux.HandleFunc("GET /api/grants", s.grants)
-	mux.HandleFunc("GET /api/grants/{id}", s.grant)
-	mux.HandleFunc("GET /api/grants/{id}/terms", s.terms)
-	mux.HandleFunc("GET /api/activity", s.activity)
-	mux.HandleFunc("GET /api/activity/stream", s.activityStream)
-	mux.HandleFunc("GET /api/stats", s.stats)
-	mux.HandleFunc("GET /api/indexer", s.indexer)
+	mux.Handle("GET /metrics", metrics.Handler())
+	for _, r := range s.routes() {
+		mux.HandleFunc(r.method+" "+r.pattern, r.handler)
+	}
 	return mux
+}
+
+// Routes returns the instrumented API route table. Every request is timed and
+// the Prometheus scrape endpoint at /metrics is served alongside the API.
+func (s *Server) Routes() http.Handler {
+	return metrics.MetricsMiddleware(s.routesMux())
 }
 
 // index describes the service at the root path. This API is headless, so
@@ -60,6 +90,7 @@ func (s *Server) index(w http.ResponseWriter, r *http.Request) {
 			"GET /healthz",
 			"GET /api/institutions",
 			"GET /api/institutions/{address}",
+			"GET /api/institutions/{address}/stats",
 			"GET /api/grants?sponsor=&institution=&status=",
 			"GET /api/grants/{id}",
 			"GET /api/grants/{id}/terms",
@@ -67,6 +98,8 @@ func (s *Server) index(w http.ResponseWriter, r *http.Request) {
 			"GET /api/activity/stream",
 			"GET /api/stats",
 			"GET /api/indexer",
+			"GET /metrics",
+			"GET /openapi.json",
 		},
 		"app":        "https://tuitio-frontend.vercel.app",
 		"repository": "https://github.com/tetedu/tuitio-backend",
@@ -105,6 +138,21 @@ func (s *Server) institution(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, one)
+}
+
+// institutionStats serves per-school grant and term totals aggregated in SQL,
+// replacing the N+1 queries the institution page would otherwise run.
+func (s *Server) institutionStats(w http.ResponseWriter, r *http.Request) {
+	st, err := s.store.InstitutionStats(r.Context(), r.PathValue("address"))
+	if errors.Is(err, pgx.ErrNoRows) {
+		writeError(w, http.StatusNotFound, "institution not found")
+		return
+	}
+	if err != nil {
+		writeInternal(w, "institution stats", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, st)
 }
 
 func (s *Server) grants(w http.ResponseWriter, r *http.Request) {
