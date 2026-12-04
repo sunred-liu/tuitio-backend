@@ -3,7 +3,7 @@ package main
 
 import (
 	"context"
-	"log"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -11,25 +11,34 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/tetedu/tuitio-backend/internal/activity"
 	"github.com/tetedu/tuitio-backend/internal/api"
+	"github.com/tetedu/tuitio-backend/internal/chain"
 	"github.com/tetedu/tuitio-backend/internal/config"
 	"github.com/tetedu/tuitio-backend/internal/indexer"
+	"github.com/tetedu/tuitio-backend/internal/log"
+	"github.com/tetedu/tuitio-backend/internal/reconcile"
 	"github.com/tetedu/tuitio-backend/internal/rpc"
 	"github.com/tetedu/tuitio-backend/internal/store"
 )
 
 func main() {
+	log.SetDefault(log.New(os.Getenv("LOG_FORMAT")))
+
 	cfg, err := config.Load()
 	if err != nil {
-		log.Fatalf("config: %v", err)
+		slog.Default().Error("config load failed", "error", err)
+		os.Exit(1)
 	}
+	log.LogConfig(context.Background(), cfg)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
 	st, err := store.Connect(ctx, cfg.DatabaseURL)
 	if err != nil {
-		log.Fatalf("store: %v", err)
+		slog.Default().Error("store connect failed", "error", err)
+		os.Exit(1)
 	}
 	defer st.Close()
 
@@ -39,18 +48,50 @@ func main() {
 		time.Duration(cfg.PollSeconds)*time.Second,
 		cfg.StartLedger,
 	)
+
+	// Live-activity broker: the indexer publishes each recorded activity and the
+	// SSE endpoint streams it. Buffer 256 events per subscriber so a brief
+	// client stall never backs up the indexer.
+	broker := activity.NewBroker(256)
+	ix.SetBroker(broker)
+	// Simulation needs an existing account to name as the transaction source;
+	// it neither signs nor submits, so any funded address works.
+	reconcileSource := os.Getenv("RECONCILE_SOURCE")
+	if reconcileSource == "" {
+		reconcileSource = "GCPYAUYJNA3FQDJBEKCVHAD5TQYLNIZVNQHVVB4ZLK76B4K3EQPLBLEH"
+	}
+	reader := chain.NewReader(cfg.RpcURL, reconcileSource)
+	esc := chain.NewEscrow(reader, cfg.EscrowContract)
+	reg := chain.NewRegistry(reader, cfg.RegistryContract)
+
+	// Run a reconciliation pass automatically when the indexer detects a skipped
+	// history gap, and (optionally) on a periodic safety-net cadence. Passes
+	// never overlap: concurrent triggers are coalesced.
+	var repo reconcile.Repo = st
+	super := reconcile.NewSupervisor(
+		func(ctx context.Context) (reconcile.Report, error) {
+			return reconcile.Run(ctx, esc, reg, repo)
+		},
+		func(ctx context.Context, repaired int) error {
+			return st.RecordReconcile(ctx, repaired)
+		},
+	)
+	ix.SetGapHandler(func(ctx context.Context) { super.Trigger(ctx) })
+	super.StartPeriodic(ctx, time.Duration(cfg.ReconcileIntervalSeconds)*time.Second)
+
 	go ix.Run(ctx)
 
 	srv := &http.Server{
 		Addr:              net.JoinHostPort(cfg.Host, cfg.Port),
-		Handler:           api.New(st).RoutesWithCORS(cfg.AllowedOrigins),
+		Handler:           api.New(st).SetActivityBroker(broker).RoutesWithCORS(cfg.AllowedOrigins, cfg.CacheMaxAge),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 
 	go func() {
-		log.Printf("api: listening on :%s", cfg.Port)
+		slog.Default().Info("api listening", "port", cfg.Port)
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			log.Fatalf("listen: %v", err)
+			slog.Default().Error("api listen failed", "error", err)
+			os.Exit(1)
 		}
 	}()
 
@@ -58,7 +99,7 @@ func main() {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := srv.Shutdown(shutdownCtx); err != nil {
-		log.Printf("shutdown: %v", err)
+		slog.Default().Error("api shutdown", "error", err)
 	}
 	os.Exit(0)
 }

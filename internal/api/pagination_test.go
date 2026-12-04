@@ -79,7 +79,7 @@ func cursorParam(cursor string) string {
 
 // walkPages drives an endpoint with ?limit=2 and follows next_cursor until it
 // is empty, asserting that every row appears exactly once.
-func walkPages(t *testing.T, mux *http.ServeMux, path string, total int, key func([]byte) (map[string]bool, error)) {
+func walkPages(t *testing.T, mux http.Handler, path string, total int, key func([]byte) (map[string]bool, error)) {
 	t.Helper()
 	seen := map[string]bool{}
 	cursor := ""

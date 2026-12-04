@@ -2,10 +2,14 @@ package indexer
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
-	"log"
+	"log/slog"
+	"os"
 	"time"
 
+	"github.com/tetedu/tuitio-backend/internal/activity"
+	"github.com/tetedu/tuitio-backend/internal/metrics"
 	"github.com/tetedu/tuitio-backend/internal/rpc"
 	"github.com/tetedu/tuitio-backend/internal/store"
 )
@@ -20,10 +24,28 @@ type Indexer struct {
 	contracts   []string
 	poll        time.Duration
 	startLedger uint32
+	broker      *activity.Broker
+	// onGap, if set, is invoked right after a skipped-history gap is detected
+	// and recorded. It is the natural trigger for a reconciliation pass. The
+	// indexer never blocks on it: handlers should return quickly (e.g. fire a
+	// background pass) rather than do the work inline.
+	onGap func(ctx context.Context)
 }
 
 func New(client *rpc.Client, st *store.Store, contracts []string, poll time.Duration, startLedger uint32) *Indexer {
 	return &Indexer{rpc: client, store: st, contracts: contracts, poll: poll, startLedger: startLedger}
+}
+
+// SetBroker attaches the live-activity broker. When set, every activity the
+// indexer records is also published to subscribers of GET /api/activity/stream.
+func (ix *Indexer) SetBroker(b *activity.Broker) {
+	ix.broker = b
+}
+
+// SetGapHandler registers a callback invoked when the indexer has to skip
+// history it can no longer read. A nil handler (the default) disables it.
+func (ix *Indexer) SetGapHandler(f func(ctx context.Context)) {
+	ix.onGap = f
 }
 
 // Run blocks until the context is cancelled.
@@ -47,27 +69,31 @@ func (ix *Indexer) Run(ctx context.Context) {
 func (ix *Indexer) initCursor(ctx context.Context) {
 	cursor, err := ix.store.Cursor(ctx)
 	if err != nil {
-		log.Fatalf("read cursor: %v", err)
+		slog.Default().ErrorContext(ctx, "indexer read cursor", "error", err)
+		os.Exit(1)
 	}
 	if cursor > 0 {
 		return
 	}
 	if ix.startLedger > 0 {
 		if err := ix.store.SetCursor(ctx, int64(ix.startLedger)); err != nil {
-			log.Fatalf("set cursor: %v", err)
+			slog.Default().ErrorContext(ctx, "indexer set cursor", "ledger", ix.startLedger, "error", err)
+			os.Exit(1)
 		}
-		log.Printf("indexer: starting from configured ledger %d", ix.startLedger)
+		slog.Default().InfoContext(ctx, "indexer starting from configured ledger", "ledger", ix.startLedger)
 		return
 	}
 	latest, err := ix.rpc.LatestLedger(ctx)
 	if err != nil {
-		log.Fatalf("latest ledger: %v", err)
+		slog.Default().ErrorContext(ctx, "indexer latest ledger", "error", err)
+		os.Exit(1)
 	}
 	// Start one ledger back so the first poll has a range to read.
 	if err := ix.store.SetCursor(ctx, int64(latest)-1); err != nil {
-		log.Fatalf("set cursor: %v", err)
+		slog.Default().ErrorContext(ctx, "indexer set cursor", "error", err)
+		os.Exit(1)
 	}
-	log.Printf("indexer: no history requested, starting at chain tip %d", latest)
+	slog.Default().InfoContext(ctx, "indexer no history requested, starting at chain tip", "ledger", latest)
 }
 
 func (ix *Indexer) pollOnce(ctx context.Context) {
@@ -75,7 +101,7 @@ func (ix *Indexer) pollOnce(ctx context.Context) {
 	for {
 		cursor, err := ix.store.Cursor(ctx)
 		if err != nil {
-			log.Printf("indexer: read cursor: %v", err)
+			slog.Default().ErrorContext(ctx, "indexer read cursor", "cursor", cursor, "error", err)
 			return
 		}
 
@@ -88,24 +114,27 @@ func (ix *Indexer) pollOnce(ctx context.Context) {
 			// same doomed range is retried forever and the read model
 			// silently freezes.
 			if errors.As(err, &re) && !jumped {
-				log.Printf(
-					"indexer: cursor %d is outside the RPC retention window %d-%d; "+
-						"skipping to %d. Events in that gap are lost and the read "+
-						"model may be incomplete until a reconciliation pass runs.",
-					cursor, re.Oldest, re.Newest, re.Oldest)
+				slog.Default().WarnContext(ctx, "indexer cursor outside retention window; skipping forward",
+					"cursor", cursor, "oldest", re.Oldest, "newest", re.Newest, "new_cursor", int64(re.Oldest)-1)
 				if err := ix.store.SetCursor(ctx, int64(re.Oldest)-1); err != nil {
-					log.Printf("indexer: set cursor: %v", err)
+					slog.Default().ErrorContext(ctx, "indexer set cursor", "cursor", int64(re.Oldest)-1, "error", err)
 					return
 				}
 				if err := ix.store.RecordGap(ctx, cursor, int64(re.Oldest)); err != nil {
-					log.Printf("indexer: record gap: %v", err)
+					slog.Default().ErrorContext(ctx, "indexer record gap", "error", err)
+				}
+				// The gap is the exact moment a reconciliation pass is needed;
+				// surface it to a registered handler (e.g. to trigger one)
+				// without blocking the indexer loop.
+				if ix.onGap != nil {
+					ix.onGap(ctx)
 				}
 				// Only one jump per poll, so a persistently bad range cannot
 				// spin this loop.
 				jumped = true
 				continue
 			}
-			log.Printf("indexer: get events: %v", err)
+			slog.Default().ErrorContext(ctx, "indexer get events", "cursor", cursor, "error", err)
 			return
 		}
 
@@ -115,8 +144,10 @@ func (ix *Indexer) pollOnce(ctx context.Context) {
 				next = int64(latest)
 			}
 			if err := ix.store.RecordProgress(ctx, next, int64(latest)); err != nil {
-				log.Printf("indexer: record progress: %v", err)
+				slog.Default().ErrorContext(ctx, "indexer record progress", "error", err)
 			}
+			slog.Default().DebugContext(ctx, "indexer no new events", "cursor", cursor, "latest", int64(latest))
+			metrics.RecordIndexerProgress(next, int64(latest))
 			return
 		}
 
@@ -128,7 +159,7 @@ func (ix *Indexer) pollOnce(ctx context.Context) {
 			}
 			decoded, err := decodeEvent(ev)
 			if err != nil {
-				log.Printf("indexer: skip undecodable event ledger %d: %v", ev.Ledger, err)
+				slog.Default().WarnContext(ctx, "indexer skipping undecodable event", "ledger", ev.Ledger, "error", err)
 				continue
 			}
 			if decoded == nil {
@@ -141,12 +172,16 @@ func (ix *Indexer) pollOnce(ctx context.Context) {
 		}
 
 		if err := ix.store.Apply(ctx, applied, maxLedger); err != nil {
-			log.Printf("indexer: apply: %v", err)
+			slog.Default().ErrorContext(ctx, "indexer apply events", "ledger", maxLedger, "count", len(applied), "error", err)
 			return
 		}
 		if err := ix.store.RecordProgress(ctx, maxLedger, int64(latest)); err != nil {
-			log.Printf("indexer: record progress: %v", err)
+			slog.Default().ErrorContext(ctx, "indexer record progress", "error", err)
 		}
+		metrics.RecordIndexerProgress(maxLedger, int64(latest))
+
+		slog.Default().InfoContext(ctx, "indexer applied events",
+			"ledger", maxLedger, "cursor", cursor, "events", len(events), "applied", len(applied), "latest", int64(latest))
 
 		ix.recordActivity(ctx, events)
 
@@ -279,8 +314,20 @@ func (ix *Indexer) recordActivity(ctx context.Context, events []rpc.Event) {
 		// GrantCreated arrives without a timestamp; use the attested-free
 		// fields as-is. The activity row keeps the raw payload.
 		if err := ix.store.RecordActivity(ctx, int64(ev.Ledger), ev.TxHash, ev.ContractID, name, decoded); err != nil {
-			log.Printf("indexer: record activity: %v", err)
+			slog.Default().ErrorContext(ctx, "indexer record activity", "ledger", ev.Ledger, "error", err)
 			return
+		}
+		if ix.broker != nil {
+			if raw, mErr := json.Marshal(decoded); mErr == nil {
+				ix.broker.Publish(activity.Event{
+					Ledger:   int64(ev.Ledger),
+					TxHash:   ev.TxHash,
+					Contract: ev.ContractID,
+					Event:    name,
+					Payload:  raw,
+					SeenAt:   time.Now().UTC(),
+				})
+			}
 		}
 	}
 }
