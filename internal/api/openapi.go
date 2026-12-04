@@ -59,6 +59,17 @@ func openAPIPaths() map[string]any {
 				},
 			},
 		},
+		"/api/institutions/{address}/stats": map[string]any{
+			"get": map[string]any{
+				"summary":     "Per-institution grant and term totals aggregated in SQL",
+				"operationId": "getInstitutionStats",
+				"parameters":  []map[string]any{pathParam("address", "Stellar account address of the institution")},
+				"responses": map[string]any{
+					"200": responseRef("InstitutionStats"),
+					"404": errorResponse(),
+				},
+			},
+		},
 		"/api/grants": map[string]any{
 			"get": map[string]any{
 				"summary":     "List grants, optionally filtered",
@@ -171,6 +182,17 @@ func openAPISchemas() map[string]any {
 			},
 		},
 		"Institutions": arrayOf("Institution"),
+		"InstitutionStats": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"address":        str(),
+				"grants_total":   integer(),
+				"terms_released": integer(),
+				"terms_refunded": integer(),
+				"total_released": integer(),
+				"dispute_rate":   map[string]any{"type": "number"},
+			},
+		},
 		"Grant": map[string]any{
 			"type": "object",
 			"properties": map[string]any{
