@@ -2,11 +2,14 @@ package indexer
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"os"
 	"time"
 
+	"github.com/tetedu/tuitio-backend/internal/activity"
+	"github.com/tetedu/tuitio-backend/internal/metrics"
 	"github.com/tetedu/tuitio-backend/internal/rpc"
 	"github.com/tetedu/tuitio-backend/internal/store"
 )
@@ -21,10 +24,28 @@ type Indexer struct {
 	contracts   []string
 	poll        time.Duration
 	startLedger uint32
+	broker      *activity.Broker
+	// onGap, if set, is invoked right after a skipped-history gap is detected
+	// and recorded. It is the natural trigger for a reconciliation pass. The
+	// indexer never blocks on it: handlers should return quickly (e.g. fire a
+	// background pass) rather than do the work inline.
+	onGap func(ctx context.Context)
 }
 
 func New(client *rpc.Client, st *store.Store, contracts []string, poll time.Duration, startLedger uint32) *Indexer {
 	return &Indexer{rpc: client, store: st, contracts: contracts, poll: poll, startLedger: startLedger}
+}
+
+// SetBroker attaches the live-activity broker. When set, every activity the
+// indexer records is also published to subscribers of GET /api/activity/stream.
+func (ix *Indexer) SetBroker(b *activity.Broker) {
+	ix.broker = b
+}
+
+// SetGapHandler registers a callback invoked when the indexer has to skip
+// history it can no longer read. A nil handler (the default) disables it.
+func (ix *Indexer) SetGapHandler(f func(ctx context.Context)) {
+	ix.onGap = f
 }
 
 // Run blocks until the context is cancelled.
@@ -102,6 +123,12 @@ func (ix *Indexer) pollOnce(ctx context.Context) {
 				if err := ix.store.RecordGap(ctx, cursor, int64(re.Oldest)); err != nil {
 					slog.Default().ErrorContext(ctx, "indexer record gap", "error", err)
 				}
+				// The gap is the exact moment a reconciliation pass is needed;
+				// surface it to a registered handler (e.g. to trigger one)
+				// without blocking the indexer loop.
+				if ix.onGap != nil {
+					ix.onGap(ctx)
+				}
 				// Only one jump per poll, so a persistently bad range cannot
 				// spin this loop.
 				jumped = true
@@ -120,6 +147,7 @@ func (ix *Indexer) pollOnce(ctx context.Context) {
 				slog.Default().ErrorContext(ctx, "indexer record progress", "error", err)
 			}
 			slog.Default().DebugContext(ctx, "indexer no new events", "cursor", cursor, "latest", int64(latest))
+			metrics.RecordIndexerProgress(next, int64(latest))
 			return
 		}
 
@@ -150,6 +178,7 @@ func (ix *Indexer) pollOnce(ctx context.Context) {
 		if err := ix.store.RecordProgress(ctx, maxLedger, int64(latest)); err != nil {
 			slog.Default().ErrorContext(ctx, "indexer record progress", "error", err)
 		}
+		metrics.RecordIndexerProgress(maxLedger, int64(latest))
 
 		slog.Default().InfoContext(ctx, "indexer applied events",
 			"ledger", maxLedger, "cursor", cursor, "events", len(events), "applied", len(applied), "latest", int64(latest))
@@ -287,6 +316,18 @@ func (ix *Indexer) recordActivity(ctx context.Context, events []rpc.Event) {
 		if err := ix.store.RecordActivity(ctx, int64(ev.Ledger), ev.TxHash, ev.ContractID, name, decoded); err != nil {
 			slog.Default().ErrorContext(ctx, "indexer record activity", "ledger", ev.Ledger, "error", err)
 			return
+		}
+		if ix.broker != nil {
+			if raw, mErr := json.Marshal(decoded); mErr == nil {
+				ix.broker.Publish(activity.Event{
+					Ledger:   int64(ev.Ledger),
+					TxHash:   ev.TxHash,
+					Contract: ev.ContractID,
+					Event:    name,
+					Payload:  raw,
+					SeenAt:   time.Now().UTC(),
+				})
+			}
 		}
 	}
 }
